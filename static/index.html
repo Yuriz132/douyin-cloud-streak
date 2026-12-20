@@ -1225,18 +1225,33 @@
     >
       <div style="font-size: 13px; color: var(--text-muted); margin-bottom: 14px; line-height: 1.6;">
         为账号 <strong>{{ currentAccount.name }}</strong> 登录抖音。请打开手机抖音 App → 扫一扫，扫描下方二维码并确认登录。
+        若扫码后出现短信二次验证，请在本窗口发送并填写验证码。
       </div>
 
       <div style="display: flex; flex-direction: column; align-items: center; gap: 12px;">
         <div v-if="loginState.qrcode" style="padding: 10px; background: #fff; border: 1px solid var(--border-color); border-radius: var(--radius-sm); line-height: 0;">
           <img :src="loginState.qrcode" alt="登录二维码" style="width: 220px; height: 220px; object-fit: contain;" />
         </div>
-        <div v-else-if="isLoginBusy" v-loading="true" style="width: 240px; height: 240px; display: flex; align-items: center; justify-content: center; background: var(--bg-surface-subtle); border-radius: var(--radius-sm);">
+        <div v-else-if="isLoginBusy && loginState.status !== 'waiting_sms'" v-loading="true" style="width: 240px; height: 240px; display: flex; align-items: center; justify-content: center; background: var(--bg-surface-subtle); border-radius: var(--radius-sm);">
+        </div>
+
+        <div v-if="loginState.status === 'waiting_sms'" style="width: 100%; text-align: left; padding: 4px 2px 0;">
+          <div style="font-size: 13px; color: var(--text-regular); margin-bottom: 10px; line-height: 1.6;">
+            抖音要求短信二次验证。点击发送后，验证码会发到账号绑定手机；收到后填入下方并提交。
+          </div>
+          <el-button type="primary" class="btn-action-primary" style="width: 100%; margin-bottom: 10px;" :loading="smsSending" @click="sendLoginSms">
+            {{ loginState.sms_sent ? '重新发送验证码' : '发送验证码' }}
+          </el-button>
+          <div style="display: flex; gap: 8px;">
+            <el-input v-model="smsCodeInput" maxlength="8" placeholder="输入短信验证码" @keyup.enter="submitLoginSms" />
+            <el-button type="success" :loading="smsSubmitting" @click="submitLoginSms">提交</el-button>
+          </div>
         </div>
 
         <div style="font-size: 13.5px; font-weight: 600;">
           {{ loginState.message || '等待中…' }}
           <span v-if="loginState.status === 'waiting_scan'" style="color: #16a34a;">（等待扫码确认）</span>
+          <span v-if="loginState.status === 'waiting_sms'" style="color: #d97706;">（等待短信验证）</span>
         </div>
         <div v-if="loginState.deep_link && isSafeDeepLink && loginState.status === 'waiting_scan'" style="margin-top: 4px;">
           <a :href="loginState.deep_link" target="_blank" rel="noopener noreferrer" style="text-decoration: none;">
@@ -1358,7 +1373,7 @@
           if (typeof window !== 'undefined' && window.__SERVER_AUTH_TOKEN__) {
             return window.__SERVER_AUTH_TOKEN__;
           }
-          return localStorage.getItem('dcs_auth_token') || 'spark_secret_token_change_me';
+          return localStorage.getItem('dcs_auth_token') || '';
         };
         const setToken = (t) => {
           if (typeof window !== 'undefined') {
@@ -1792,9 +1807,12 @@
         };
 
         // ── 网页扫码登录 ──
-        const LOGIN_BUSY_STATES = ['queuing', 'starting', 'waiting_scan'];
+        const LOGIN_BUSY_STATES = ['queuing', 'starting', 'waiting_scan', 'waiting_sms'];
         const qrDialogVisible = ref(false);
-        const loginState = ref({ status: 'idle', message: '', qrcode: '', deep_link: '', error: '' });
+        const loginState = ref({ status: 'idle', message: '', qrcode: '', deep_link: '', error: '', sms_required: false, sms_sent: false });
+        const smsCodeInput = ref('');
+        const smsSending = ref(false);
+        const smsSubmitting = ref(false);
         // 深链只放行 https 与抖音官方 App scheme，防止 javascript:/data: 等危险协议注入
         const isSafeDeepLink = computed(() => {
           const v = String(loginState.value.deep_link || '');
@@ -1831,8 +1849,42 @@
           loginPollTimer = setInterval(pollLoginStatus, 1500);
         };
 
+        const sendLoginSms = async () => {
+          if (smsSending.value) return;
+          smsSending.value = true;
+          try {
+            const res = await api.post('/api/login/sms/send');
+            ElementPlus.ElMessage.success(res.data.message || '已请求发送验证码');
+            await pollLoginStatus();
+          } catch (e) {
+            ElementPlus.ElMessage.error(e.response?.data?.detail || e.message || '发送验证码失败');
+          } finally {
+            smsSending.value = false;
+          }
+        };
+
+        const submitLoginSms = async () => {
+          const code = String(smsCodeInput.value || '').trim();
+          if (!/^\d{4,8}$/.test(code)) {
+            ElementPlus.ElMessage.warning('请输入 4~8 位数字短信验证码');
+            return;
+          }
+          if (smsSubmitting.value) return;
+          smsSubmitting.value = true;
+          try {
+            const res = await api.post('/api/login/sms/submit', { code });
+            ElementPlus.ElMessage.success(res.data.message || '验证码已提交');
+            await pollLoginStatus();
+          } catch (e) {
+            ElementPlus.ElMessage.error(e.response?.data?.detail || e.message || '提交验证码失败');
+          } finally {
+            smsSubmitting.value = false;
+          }
+        };
+
         const startQrLogin = async () => {
-          loginState.value = { status: 'queuing', message: '正在排队获取浏览器名额…', qrcode: '', error: '' };
+          smsCodeInput.value = '';
+          loginState.value = { status: 'queuing', message: '正在排队获取浏览器名额…', qrcode: '', error: '', sms_required: false, sms_sent: false };
           try {
             await api.post('/api/login/start');
             startLoginPolling();
@@ -1851,7 +1903,8 @@
             + '1. 请先拿出手机，打开抖音 App 并登录，做好扫码准备<br/>'
             + '2. 点击「开始扫码」后，二维码生成约需 20~40 秒，请耐心等待<br/>'
             + '3. 二维码出现后请<b>立即扫码</b>，它会不定时自动刷新，请时刻关注其变化<br/>'
-            + '4. 若提示安全验证，页面会弹出<b>新的二维码</b>，请继续用手机扫码完成验证'
+            + '4. 若提示刷脸等安全验证，页面会弹出<b>新的二维码</b>，请继续用手机扫码完成验证<br/>'
+            + '5. 若提示<b>短信二次验证</b>，请在弹窗中点击「发送验证码」，收到短信后填入并提交'
             + '</div>',
             '手机扫码登录须知',
             {
@@ -1870,7 +1923,7 @@
           stopLoginPolling();
           if (isLoginBusy.value) {
             try { await api.post('/api/login/cancel'); } catch (e) { /* ignore */ }
-            loginState.value = { status: 'cancelled', message: '已取消', qrcode: '', error: '' };
+            loginState.value = { status: 'cancelled', message: '已取消', qrcode: '', error: '', sms_required: false, sms_sent: false };
           }
         };
 
@@ -1929,6 +1982,8 @@
         onMounted(() => {
           if (typeof window !== 'undefined' && window.__SERVER_AUTH_TOKEN__) {
             setToken(window.__SERVER_AUTH_TOKEN__);
+          } else if (!localStorage.getItem('dcs_auth_token')) {
+            tokenDialogVisible.value = true;
           }
           loadAll();
           setInterval(loadStatus, 10000);
@@ -1988,6 +2043,11 @@
           isLoginBusy,
           openQrLogin,
           startQrLogin,
+          sendLoginSms,
+          submitLoginSms,
+          smsCodeInput,
+          smsSending,
+          smsSubmitting,
           cancelLoginPolling,
           checkLoginNow,
           loginChecking,
