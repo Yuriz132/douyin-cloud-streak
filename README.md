@@ -1,3 +1,15 @@
+<p align="center">
+  <img src="./assets/banner.svg" alt="抖音云端自动续火花 · Douyin Cloud Streak" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/Yuriz132/douyin-cloud-streak/stargazers"><img src="https://img.shields.io/github/stars/Yuriz132/douyin-cloud-streak?style=for-the-badge&color=FE2C55" alt="Stars" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-25F4EE?style=for-the-badge" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
+  <img src="https://img.shields.io/badge/FastAPI-Web%20UI-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI" />
+  <img src="https://img.shields.io/badge/Docker-Ready-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker" />
+</p>
+
 # 抖音云端自动续火花 · 零基础纯小白完整教程 (Douyin Cloud Streak)
 
 > 🎁 **【新手福利 · 免费获取云服务器教程（零成本搭建）】**：

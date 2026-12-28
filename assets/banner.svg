@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="抖音云端自动续火花 Douyin Cloud Streak">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#14090E"/>
+      <stop offset="55%" stop-color="#1E1018"/>
+      <stop offset="100%" stop-color="#101827"/>
+    </linearGradient>
+    <linearGradient id="flame" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#FE2C55"/>
+      <stop offset="55%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#FDE047"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#25F4EE"/>
+      <stop offset="50%" stop-color="#FE2C55"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="82%" cy="50%" r="36%">
+      <stop offset="0%" stop-color="#FE2C55" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#FE2C55" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="320" rx="20" fill="url(#bg)"/>
+  <rect width="1200" height="320" rx="20" fill="url(#glow)"/>
+  <rect x="1" y="1" width="1198" height="318" rx="19" fill="none" stroke="#FE2C55" stroke-opacity="0.35" stroke-width="1.5"/>
+
+  <rect x="64" y="50" width="234" height="32" rx="16" fill="#2A121C" stroke="#FE2C55" stroke-opacity="0.6"/>
+  <circle cx="84" cy="66" r="5" fill="#25F4EE"/>
+  <text x="98" y="72" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="14" fill="#FDE68A" font-weight="600">DOUYIN CLOUD STREAK</text>
+
+  <text x="64" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="50" font-weight="800" fill="#FFFFFF">抖音云端自动续火花</text>
+  <rect x="64" y="160" width="210" height="4" rx="2" fill="url(#bar)"/>
+
+  <text x="64" y="204" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="22" fill="#E2E8F0">每天定时自动给抖音好友发消息 · 零基础 10 分钟云端部署</text>
+  <text x="64" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" fill="#94A3B8">手机扫码登录 · 网页端勾选好友 · 多账号调度 · 支持 Docker 与一键脚本</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="14" fill="#F8FAFC">
+    <rect x="64" y="264" width="110" height="28" rx="8" fill="#1E1B2E" stroke="#25F4EE" stroke-opacity="0.5"/>
+    <text x="119" y="283" text-anchor="middle">FastAPI</text>
+    <rect x="186" y="264" width="128" height="28" rx="8" fill="#1E1B2E" stroke="#FE2C55" stroke-opacity="0.5"/>
+    <text x="250" y="283" text-anchor="middle">Playwright</text>
+    <rect x="326" y="264" width="136" height="28" rx="8" fill="#1E1B2E" stroke="#FB923C" stroke-opacity="0.5"/>
+    <text x="394" y="283" text-anchor="middle">APScheduler</text>
+  </g>
+
+  <g transform="translate(960, 160)">
+    <rect x="-130" y="-100" width="260" height="200" rx="22" fill="#160E16" stroke="#3F2230" stroke-width="1.5"/>
+    <path d="M 0 -64 C 24 -36, 44 -14, 40 16 C 37 40, 18 54, 0 54 C -22 54, -40 36, -38 12 C -36 -8, -18 -20, -14 -38 C -8 -28, -4 -36, 0 -64 Z" fill="url(#flame)"/>
+    <path d="M 0 -16 C 12 0, 18 14, 15 28 C 12 40, 6 44, 0 44 C -8 44, -16 36, -15 24 C -14 10, -4 2, 0 -16 Z" fill="#FEF08A"/>
+    <rect x="-86" y="64" width="172" height="24" rx="12" fill="#2A121C"/>
+    <text x="0" y="81" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#25F4EE">AUTO STREAK · 21:00</text>
+  </g>
+</svg>
