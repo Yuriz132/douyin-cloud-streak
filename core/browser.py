@@ -9,9 +9,10 @@
 - 浏览器实例池（实例按账号复用）：
   所有浏览器任务经 core.executor 的单一工作线程顺序执行，sync Playwright
   实例绑定该线程，可安全复用。同一登录态账号的短任务（同步联系人 / 发送）
-  复用同一个 Chromium 实例，避免每次冷启动 launch 的耗时；空闲超时后惰性
-  回收，进程退出时统一清理。
-- 完善的生命周期管理与异常兜底。
+  复用同一个 Chromium 实例，避免每次冷启动 launch 的耗时；空闲超时后回收，
+  进程退出时统一清理。
+- 完善的生命周期管理与异常兜底：任务级 BrowserContext / Page 在 with 退出时
+  关闭（含异常与创建失败路径），浏览器实例留在池中供后续短任务复用。
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ _COMMON_ARGS = [
 # 池 key = 登录态文件路径（无登录态时用 "__no_state__"），即按账号隔离。
 # entry = {"browser", "refs", "last_used"}
 # 说明：所有 open_browser 都在 core.executor 的单工作线程内调用，实例只被
-# 该线程使用，因此可安全复用；回收也只在工作线程内惰性进行。
+# 该线程使用，因此可安全复用；空闲回收由同一工作线程在队列空闲时执行。
 #
 # Playwright 驱动进程（sync_playwright().start()）为进程内全局单例：sync API
 # 的 start() 会在当前线程留下一个运行中的 asyncio loop，同一线程再次 start()
@@ -70,21 +71,60 @@ def _ensure_playwright():
     return _PW
 
 
+def _close_quietly(obj) -> bool:
+    """尽力关闭 Playwright 对象。成功或对象为空返回 True，关闭失败返回 False。"""
+    if obj is None:
+        return True
+    closer = getattr(obj, "close", None)
+    if closer is None:
+        return True
+    try:
+        closer()
+        return True
+    except Exception:
+        return False
+
+
+def _close_task_resources(page, context) -> bool:
+    """关闭任务创建的 Page 与 BrowserContext。全部成功返回 True。"""
+    page_ok = True
+    if page is not None:
+        already_closed = False
+        try:
+            already_closed = bool(page.is_closed())
+        except Exception:
+            already_closed = False
+        if not already_closed:
+            page_ok = _close_quietly(page)
+    context_ok = _close_quietly(context)
+    return page_ok and context_ok
+
+
 def _reclaim(entry: dict) -> None:
     """关闭并回收一个浏览器实例（幂等）。应在工作线程内调用。
 
-    只关闭浏览器，不停止 Playwright 驱动（全局共享，由 shutdown_pool 统一释放）。
+    先关掉残留 context，再关浏览器。不停止 Playwright 驱动（全局共享，由
+    shutdown_pool 统一释放）。关闭失败只记日志，调用方仍会丢弃该 entry。
     """
     browser = entry.get("browser")
-    if browser:
-        try:
-            browser.close()
-        except Exception:
-            pass
+    if not browser:
+        return
+    try:
+        contexts = list(getattr(browser, "contexts", []) or [])
+    except Exception:
+        contexts = []
+    for ctx in contexts:
+        if not _close_quietly(ctx):
+            logger.warning("回收浏览器时关闭残留 BrowserContext 失败")
+    try:
+        browser.close()
+    except Exception:
+        logger.warning("关闭 Chromium 实例失败，进程可能仍占用资源", exc_info=True)
+    entry["browser"] = None
 
 
 def _reap_idle(now: float) -> None:
-    """惰性回收所有空闲超时的实例（须在工作线程内调用）。"""
+    """回收所有空闲超时的实例（须已持有 _POOL_LOCK，且在工作线程内调用）。"""
     for key in list(_BROWSER_POOL.keys()):
         e = _BROWSER_POOL.get(key)
         if not e:
@@ -92,6 +132,12 @@ def _reap_idle(now: float) -> None:
         if e.get("refs", 0) == 0 and now - e.get("last_used", 0) > POOL_IDLE_TIMEOUT:
             _BROWSER_POOL.pop(key, None)
             _reclaim(e)
+
+
+def reap_idle() -> None:
+    """工作线程空闲回调：无需等待下一次 open_browser 即可回收超时实例。"""
+    with _POOL_LOCK:
+        _reap_idle(time.time())
 
 
 def _new_pool_entry() -> dict:
@@ -102,6 +148,17 @@ def _new_pool_entry() -> dict:
         "refs": 0,
         "last_used": time.time(),
     }
+
+
+def _drop_pool_entry(key: str, entry: dict | None) -> None:
+    """从池中移除并关闭指定实例（用于 context 关闭失败等不可复用场景）。"""
+    if entry is None:
+        return
+    with _POOL_LOCK:
+        current = _BROWSER_POOL.get(key)
+        if current is entry:
+            _BROWSER_POOL.pop(key, None)
+    _reclaim(entry)
 
 
 def shutdown_pool() -> None:
@@ -144,9 +201,9 @@ def open_browser(state_path: Path | str | None = None, headless: bool = True, **
             page.goto(url)
             ...
 
-    退出 with 块时释放引用并归还池（不立即关闭浏览器）；实例空闲超时后由
-    池惰性回收。池按登录态文件隔离，同一账号的短任务复用同一 Chromium，
-    避免每次冷启动 launch（实例池按账号复用）。
+    退出 with 块时关闭本任务创建的 Page 与 BrowserContext，再释放引用并归还
+    池（不立即关闭浏览器）；实例空闲超时后由池回收。池按登录态文件隔离，
+    同一账号的短任务复用同一 Chromium，避免每次冷启动 launch。
 
     注意：本函数须在 core.executor 的单工作线程内调用（所有浏览器任务都经
     该线程执行）。sync Playwright 实例绑定创建线程，跨线程复用会崩溃。
@@ -160,6 +217,8 @@ def open_browser(state_path: Path | str | None = None, headless: bool = True, **
 
     acquire_browser_slot()
     entry = None
+    context = None
+    page = None
     try:
         with _POOL_LOCK:
             _reap_idle(time.time())
@@ -203,8 +262,20 @@ def open_browser(state_path: Path | str | None = None, headless: bool = True, **
 
         yield p, browser, context, page
     finally:
-        with _POOL_LOCK:
-            if entry and entry.get("refs", 0) > 0:
-                entry["refs"] -= 1
-                entry["last_used"] = time.time()
-        release_browser_slot()
+        resources_closed = True
+        try:
+            resources_closed = _close_task_resources(page, context)
+        except Exception:
+            resources_closed = False
+            logger.warning("关闭任务 BrowserContext/Page 时出现异常", exc_info=True)
+        try:
+            if not resources_closed:
+                logger.warning("任务 BrowserContext/Page 关闭失败，丢弃对应浏览器实例以免泄漏")
+                _drop_pool_entry(key, entry)
+            else:
+                with _POOL_LOCK:
+                    if entry and entry.get("refs", 0) > 0:
+                        entry["refs"] -= 1
+                        entry["last_used"] = time.time()
+        finally:
+            release_browser_slot()

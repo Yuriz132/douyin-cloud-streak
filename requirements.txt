@@ -5,6 +5,8 @@ playwright-stealth>=1.0.6
 apscheduler>=3.10.4
 python-multipart>=0.0.9
 pydantic>=2.6.0
+# Python 3.9（如 RHEL/CentOS el9 默认解释器）无法直接求值 `X | None` 注解，pydantic 需要此兼容包
+eval_type_backport; python_version < "3.10"
 python-dotenv>=1.0.1
 requests>=2.31.0
 paramiko>=3.4.0

@@ -35,11 +35,16 @@ EOF
         echo "[✓] 原 apt 源超时不可用，已收敛为 mirrors.aliyun.com 单源（并禁用海外附加源，避免 update 被拖挂）"
     fi
     apt-get update -y -o Acquire::Retries=3 -o Acquire::http::Timeout=30
-    apt-get install -y python3 python3-venv python3-pip xvfb libnss3 libnspr4 libasound2 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2t64 2>/dev/null || apt-get install -y python3 python3-venv python3-pip xvfb
+    apt-get install -y python3 python3-venv python3-pip curl xvfb libnss3 libnspr4 libasound2 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2t64 2>/dev/null || apt-get install -y python3 python3-venv python3-pip curl xvfb
 elif command -v dnf &>/dev/null; then
-    dnf install -y python3 python3-pip
+    # RHEL/CentOS/Alinux el9：必须预装 Chromium 运行库。playwright --with-deps 会回退调用 apt-get 并失败。
+    dnf install -y python3 python3-pip curl xvfb \
+      nss nspr atk at-spi2-atk cups-libs libdrm libxkbcommon \
+      libXcomposite libXdamage libXfixes libXrandr mesa-libgbm pango cairo alsa-lib
 elif command -v yum &>/dev/null; then
-    yum install -y python3 python3-pip
+    yum install -y python3 python3-pip curl xvfb \
+      nss nspr atk at-spi2-atk cups-libs libdrm libxkbcommon \
+      libXcomposite libXdamage libXfixes libXrandr mesa-libgbm pango cairo alsa-lib
 fi
 
 echo "==> 2. 创建 Python 虚拟环境..."
@@ -53,7 +58,12 @@ echo "==> 3. 安装 Python 依赖..."
 
 echo "==> 4. 安装 Playwright Chromium 浏览器内核与依赖..."
 export PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright
-"$VENV/bin/playwright" install --with-deps chromium || "$VENV/bin/playwright" install chromium
+if command -v apt-get &>/dev/null; then
+  "$VENV/bin/playwright" install --with-deps chromium || "$VENV/bin/playwright" install chromium
+else
+  # dnf/yum 环境已在步骤 1 安装系统库；--with-deps 在 el9 上会误调 apt-get
+  "$VENV/bin/playwright" install chromium
+fi
 
 echo "==> 5. 检查并配置 4G 交换空间 (Swap，防止小内存服务器被系统 OOM 崩溃)..."
 if ! swapon --show | grep -q 'swap'; then
@@ -97,7 +107,26 @@ sed "s|__DIR__|$SERVICE_DIR|g; s|__VENV__|$VENV|g" "$UNIT_SRC" > "$UNIT_DST"
 systemctl daemon-reload
 systemctl enable --now douyin-cloud-streak
 systemctl restart douyin-cloud-streak
-sleep 2
+
+echo "==> 9. 验证服务是否真正启动..."
+PORT_VALUE="$(grep '^PORT=' "$SERVICE_DIR/.env" 2>/dev/null | cut -d= -f2- | tr -d '\r\n')"
+PORT_VALUE="${PORT_VALUE:-8000}"
+STARTED=0
+for _ in $(seq 1 20); do
+  if systemctl is-active --quiet douyin-cloud-streak \
+     && curl -sf "http://127.0.0.1:${PORT_VALUE}/api/health" >/dev/null; then
+    STARTED=1
+    break
+  fi
+  sleep 1
+done
+if [ "$STARTED" -ne 1 ]; then
+  echo "[错误] 服务未能在预期时间内启动（可能是依赖缺失或进程崩溃循环）。"
+  systemctl status douyin-cloud-streak --no-pager || true
+  journalctl -u douyin-cloud-streak -n 50 --no-pager || true
+  exit 1
+fi
+echo "[✓] 服务已启动并通过健康检查"
 
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 if [ -z "$IP" ]; then

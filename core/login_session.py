@@ -8,7 +8,9 @@
 3. 成功检测            轮询 cookie 出现 sessionid/sessionid_ss 即视为登录成功，
                        自动导出 storage_state 覆盖该账号 state.json 并销毁浏览器；
 4. cancel(account_id)  手动取消；二维码过期自动点击刷新重新提取；
-5. GC                  会话整体超时（默认 5 分钟）自动回收，防浏览器泄漏。
+5. 二次验证            扫码后若出现刷脸二维码，继续提取新码；若出现短信
+                       身份认证，网页端可请求发送验证码并提交用户输入的短信码；
+6. GC                  会话整体超时自动回收，防浏览器泄漏。
 
 同账号同时只允许一个扫码会话；不同账号可各自扫码（受全局并发上限约束）。
 """
@@ -37,6 +39,8 @@ CHAT_URL = "https://www.douyin.com/chat?isPopup=1"
 
 # 扫码等待总时长：覆盖"掏手机 -> 打开抖音 -> 扫码 -> 确认"的完整动作
 SESSION_TIMEOUT = 300
+# 进入短信二次验证后额外放宽等待，给用户收短信并输入验证码的时间
+SMS_VERIFY_TIMEOUT = 180
 # 二维码自动刷新次数上限（抖音二维码约 2~3 分钟过期一次）
 QR_REFRESH_LIMIT = 5
 
@@ -69,7 +73,7 @@ def _hard_expire(aid: str) -> None:
         flag.set()
     with _guard:
         st = _sessions.get(aid)
-        if st and st["status"] in ("queuing", "starting", "waiting_scan"):
+        if st and st["status"] in _ACTIVE_STATUSES:
             st.update(status="expired", message="扫码会话超时，请重新发起扫码", qrcode="")
             logger.warning("[%s] 扫码会话触发硬超时保护（工作线程疑似卡死）", aid)
     _release_slot_once(aid)
@@ -85,6 +89,21 @@ _QR_EXPIRED_TEXTS = ["二维码已过期", "已失效", "已过期", "点击刷�
 _guard = threading.Lock()
 _sessions: dict[str, dict] = {}
 _stop_flags: dict[str, threading.Event] = {}
+_sms_lock = threading.Lock()
+_sms_send_requested: dict[str, bool] = {}
+_sms_codes: dict[str, str] = {}
+
+# 进行中的扫码/二次验证状态（前端应继续轮询）
+_ACTIVE_STATUSES = ("queuing", "starting", "waiting_scan", "waiting_sms")
+
+_SMS_VERIFY_MARKERS = (
+    "接收短信验证码",
+    "身份认证",
+    "身份验证",
+    "短信验证码",
+)
+_SMS_SEND_TEXTS = ("发送验证码", "获取验证码", "重新发送")
+_SMS_CONFIRM_TEXTS = ("确认", "确定", "提交", "下一步")
 
 
 def _new_state(aid: str, **fields) -> dict:
@@ -96,6 +115,7 @@ def _new_state(aid: str, **fields) -> dict:
         "started_at": time.time(),
         "last_active": time.time(),
         "error": "",
+        "sms_sent": False,
     }
     st.update(fields)
     return st
@@ -105,7 +125,7 @@ def start(account_id: str) -> dict:
     """为指定账号启动扫码会话（幂等：已有活跃会话则直接返回其状态）。"""
     with _guard:
         old = _sessions.get(account_id)
-        if old and old["status"] in ("queuing", "starting", "waiting_scan"):
+        if old and old["status"] in _ACTIVE_STATUSES:
             return {"ok": True, "resumed": True, **_public(old)}
         flag = threading.Event()
         _stop_flags[account_id] = flag
@@ -118,7 +138,7 @@ def start(account_id: str) -> dict:
 
     t = threading.Thread(target=_session_worker, args=(account_id, flag), daemon=True)
     t.start()
-    watchdog = threading.Timer(SESSION_TIMEOUT + 90, lambda: _hard_expire(account_id))
+    watchdog = threading.Timer(SESSION_TIMEOUT + SMS_VERIFY_TIMEOUT + 90, lambda: _hard_expire(account_id))
     watchdog.daemon = True
     watchdog.start()
     logger.info("[%s] 网页扫码会话已启动", account_id)
@@ -130,8 +150,15 @@ def status(account_id: str) -> dict:
     with _guard:
         st = _sessions.get(account_id)
         if not st:
-            return {"status": "idle", "message": "", "qrcode": "", "deep_link": ""}
-        if st["status"] == "waiting_scan":
+            return {
+                "status": "idle",
+                "message": "",
+                "qrcode": "",
+                "deep_link": "",
+                "sms_required": False,
+                "sms_sent": False,
+            }
+        if st["status"] in ("waiting_scan", "waiting_sms"):
             st["last_active"] = time.time()
         return _public(st)
 
@@ -151,12 +178,12 @@ def cancel(account_id: str) -> dict:
         time.sleep(0.1)
         with _guard:
             cur = _sessions.get(account_id)
-            if not cur or cur["status"] not in ("queuing", "starting", "waiting_scan"):
+            if not cur or cur["status"] not in _ACTIVE_STATUSES:
                 break
     else:
         with _guard:
             cur = _sessions.get(account_id)
-            if cur and cur["status"] in ("waiting_scan",):
+            if cur and cur["status"] in ("waiting_scan", "waiting_sms"):
                 cur["status"] = "cancelled"
                 cur["message"] = "已取消"
     logger.info("[%s] 扫码会话已取消", account_id)
@@ -164,13 +191,59 @@ def cancel(account_id: str) -> dict:
 
 
 def _public(st: dict) -> dict:
+    status = st["status"]
     return {
-        "status": st["status"],
+        "status": status,
         "message": st["message"],
-        "qrcode": st["qrcode"] if st["status"] == "waiting_scan" else "",
-        "deep_link": st.get("deep_link", "") if st["status"] == "waiting_scan" else "",
+        "qrcode": st["qrcode"] if status == "waiting_scan" else "",
+        "deep_link": st.get("deep_link", "") if status == "waiting_scan" else "",
         "error": st["error"],
+        "sms_required": status == "waiting_sms",
+        "sms_sent": bool(st.get("sms_sent")),
     }
+
+
+def _clear_sms_commands(aid: str) -> None:
+    with _sms_lock:
+        _sms_send_requested.pop(aid, None)
+        _sms_codes.pop(aid, None)
+
+
+def request_sms_send(account_id: str) -> dict:
+    """网页端请求发送短信验证码。实际点击由扫码工作线程执行。"""
+    with _guard:
+        st = _sessions.get(account_id)
+        if not st or st["status"] != "waiting_sms":
+            return {"ok": False, "message": "当前会话不在短信验证阶段"}
+    with _sms_lock:
+        _sms_send_requested[account_id] = True
+    _set(account_id, message="正在请求发送短信验证码…")
+    return {"ok": True, "message": "已请求发送短信验证码"}
+
+
+def submit_sms_code(account_id: str, code: str) -> dict:
+    """网页端提交短信验证码。实际填入由扫码工作线程执行。"""
+    cleaned = "".join(ch for ch in str(code or "") if ch.isdigit())
+    if not (4 <= len(cleaned) <= 8):
+        return {"ok": False, "message": "请输入 4~8 位数字短信验证码"}
+    with _guard:
+        st = _sessions.get(account_id)
+        if not st or st["status"] != "waiting_sms":
+            return {"ok": False, "message": "当前会话不在短信验证阶段"}
+    with _sms_lock:
+        _sms_codes[account_id] = cleaned
+    _set(account_id, message="正在提交短信验证码…")
+    return {"ok": True, "message": "验证码已提交，正在验证"}
+
+
+def _take_sms_send(aid: str) -> bool:
+    with _sms_lock:
+        return bool(_sms_send_requested.pop(aid, False))
+
+
+def _take_sms_code(aid: str) -> str:
+    with _sms_lock:
+        return _sms_codes.pop(aid, "")
 
 
 def _qr_looks_valid(img) -> bool:
@@ -395,6 +468,7 @@ def _session_worker(aid: str, stop_flag: threading.Event) -> None:
         face_clicked = False
         slider_polls = 0
         polls = 0
+        sms_deadline_extended = False
         while time.time() < deadline:
             if _is_stopped(aid):
                 raise CancelledError()
@@ -411,6 +485,14 @@ def _session_worker(aid: str, stop_flag: threading.Event) -> None:
             if polls % 10 == 0:
                 names = ",".join(sorted({c.get("name", "") for c in cookies if c.get("name")}))
                 logger.info("[%s] 等待扫码确认中，当前 Cookie：%s", aid, names or "无")
+
+            if _sms_verification_present(page):
+                if not sms_deadline_extended:
+                    deadline = max(deadline, time.time() + SMS_VERIFY_TIMEOUT)
+                    sms_deadline_extended = True
+                _handle_sms_verification(aid, page)
+                page.wait_for_timeout(1500)
+                continue
 
             if _qr_expired(page):
                 refresh_count += 1
@@ -485,12 +567,184 @@ def _session_worker(aid: str, stop_flag: threading.Event) -> None:
                 pass
         _release_slot_once(aid)
         _stop_flags.pop(aid, None)
+        _clear_sms_commands(aid)
         # 终态保留 120 秒供前端读取，之后由 GC 或下次 start 清理
         threading.Timer(120, lambda: _sessions.pop(aid, None)).start()
 
 
 class CancelledError(Exception):
     pass
+
+
+def _iter_frames(page):
+    """主页面 + 登录 iframe。抖音二次验证经常挂在独立 frame 里。"""
+    yield page
+    try:
+        frames = list(page.frames)
+    except Exception:
+        return
+    main = getattr(page, "main_frame", None)
+    for frame in frames:
+        if frame is page or frame is main:
+            continue
+        yield frame
+
+
+def _frame_text_visible(frame, texts: tuple[str, ...] | list[str]) -> bool:
+    for text in texts:
+        try:
+            loc = frame.get_by_text(text, exact=False)
+            if loc.count():
+                for i in range(min(loc.count(), 4)):
+                    if loc.nth(i).is_visible():
+                        return True
+        except Exception:
+            continue
+    return False
+
+
+def _sms_verification_present(page) -> bool:
+    """检测扫码后的短信二次验证页（接收短信验证码 / 发送验证码）。
+
+    「身份验证」单独出现不够，避免把刷脸二维码页误判成短信验证。
+    """
+    for frame in _iter_frames(page):
+        if _frame_text_visible(frame, ("接收短信验证码",)):
+            return True
+        has_sms_action = _frame_text_visible(frame, ("短信验证码",) + _SMS_SEND_TEXTS)
+        has_identity = _frame_text_visible(frame, ("身份认证", "身份验证"))
+        if has_sms_action and (has_identity or _sms_code_input(frame) is not None):
+            return True
+    return False
+
+
+def _sms_code_input(frame):
+    selectors = (
+        'input[placeholder*="验证码"]',
+        'input[placeholder*="短信"]',
+        'input[maxlength="6"]',
+        'input[type="tel"]',
+        'input[type="number"]',
+    )
+    for sel in selectors:
+        try:
+            loc = frame.locator(sel)
+            if loc.count() and loc.first.is_visible():
+                return loc.first
+        except Exception:
+            continue
+    return None
+
+
+def _click_text_in_frames(page, texts: tuple[str, ...] | list[str]) -> bool:
+    for frame in _iter_frames(page):
+        if _js_click_first(frame, list(texts)):
+            return True
+        for text in texts:
+            try:
+                loc = frame.get_by_text(text, exact=False)
+                if loc.count() and loc.first.is_visible():
+                    loc.first.click(timeout=1500)
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _trigger_sms_send(page) -> bool:
+    """选择短信验证方式并点击发送验证码。"""
+    _click_text_in_frames(page, ["接收短信验证码"])
+    try:
+        page.wait_for_timeout(400)
+    except Exception:
+        pass
+    return _click_text_in_frames(page, list(_SMS_SEND_TEXTS))
+
+
+def _submit_sms_code_on_page(page, code: str) -> bool:
+    """把用户输入的短信验证码填进页面并尝试确认。"""
+    filled = False
+    for frame in _iter_frames(page):
+        box = _sms_code_input(frame)
+        if box is None:
+            continue
+        try:
+            box.click(timeout=1500)
+            box.fill(code, timeout=2000)
+            filled = True
+            break
+        except Exception:
+            try:
+                box.click(timeout=1500)
+                frame.keyboard.type(code, delay=80)
+                filled = True
+                break
+            except Exception:
+                continue
+    if not filled:
+        return False
+    _click_sms_confirm(page)
+    return True
+
+
+def _click_sms_confirm(page) -> bool:
+    """点击确认按钮。使用精确匹配，避免「验证」误点到「发送验证码」。"""
+    for frame in _iter_frames(page):
+        for text in _SMS_CONFIRM_TEXTS:
+            try:
+                btn = frame.get_by_role("button", name=text)
+                if btn.count() and btn.first.is_visible():
+                    btn.first.click(timeout=1500)
+                    return True
+            except Exception:
+                pass
+            try:
+                loc = frame.get_by_text(text, exact=True)
+                if loc.count() and loc.first.is_visible():
+                    loc.first.click(timeout=1500)
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _handle_sms_verification(aid: str, page) -> None:
+    """短信二次验证：通知前端，并消费发送/提交指令。"""
+    with _guard:
+        st = _sessions.get(aid) or {}
+        already = st.get("status") == "waiting_sms"
+        sms_sent = bool(st.get("sms_sent"))
+    if not already:
+        logger.info("[%s] 检测到短信二次验证，等待网页端发送/提交验证码", aid)
+        _set(
+            aid,
+            status="waiting_sms",
+            qrcode="",
+            deep_link="",
+            message="抖音要求短信二次验证。请点击「发送验证码」，收到短信后填入验证码。",
+        )
+        # 先点开「接收短信验证码」选项，露出真正的发送按钮
+        _click_text_in_frames(page, ["接收短信验证码"])
+
+    if _take_sms_send(aid):
+        if _trigger_sms_send(page):
+            sms_sent = True
+            _set(aid, sms_sent=True, message="验证码已发送，请输入手机收到的短信验证码")
+            logger.info("[%s] 已点击发送短信验证码", aid)
+        else:
+            _set(aid, message="未能点击发送验证码，请稍后重试", error="sms_send_failed")
+            logger.warning("[%s] 点击发送短信验证码失败", aid)
+
+    code = _take_sms_code(aid)
+    if code:
+        if _submit_sms_code_on_page(page, code):
+            _set(aid, message="验证码已提交，正在确认登录…", error="")
+            logger.info("[%s] 已提交短信验证码", aid)
+        else:
+            _set(aid, message="未能在页面填入验证码，请重试", error="sms_fill_failed")
+            logger.warning("[%s] 填入短信验证码失败", aid)
+    elif sms_sent:
+        _set(aid, message="验证码已发送，请输入手机收到的短信验证码")
 
 
 def _js_click_first(page, texts: list[str]) -> bool:

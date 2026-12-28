@@ -32,7 +32,7 @@ sys.path.insert(0, str(BASE_DIR))
 
 from core.automation import fetch_chat_contacts, run_send, sync_contacts
 from core.executor import executor
-from core.browser import shutdown_pool
+from core.browser import reap_idle, shutdown_pool
 from core.config import DEFAULT_ACCOUNT_ID, account_state_path, load_config, save_config
 from core.ledger import (
     get_selected,
@@ -105,6 +105,7 @@ def main():
     args = parse_args()
     logger = setup_logging()
     print_banner()
+    executor.add_idle_hook(reap_idle)
 
     account_id = (args.account or "").strip() or DEFAULT_ACCOUNT_ID
 

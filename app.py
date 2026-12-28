@@ -115,6 +115,14 @@ def _load_env() -> None:
 
 _load_env()
 AUTH_TOKEN = os.environ.get("AUTH_TOKEN", "").strip()
+# 默认不把服务端令牌注入网页，避免任意访客拿到 AUTH_TOKEN。
+# 仅当 INJECT_AUTH_TOKEN 显式为 1/true/yes/on 时启用（适合可信内网免输入）。
+INJECT_AUTH_TOKEN = os.environ.get("INJECT_AUTH_TOKEN", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 
 
 # ── 认证 ──────────────────────────────────────────────────────────────────
@@ -374,6 +382,9 @@ async def lifespan(_app: FastAPI):
             harvest_func=_scheduled_harvest,
             on_scheduled_outcome=_on_scheduled_outcome,
         )
+        # 浏览器池空闲回收必须跑在创建 Chromium 的工作线程上
+        from core.browser import reap_idle
+        executor.add_idle_hook(reap_idle)
     except Exception as e:
         logger.warning("调度器启动失败: %s", e)
     yield
@@ -456,6 +467,11 @@ class AccountBody(BaseModel):
     enabled: bool | None = None
 
 
+class SmsCodeBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    code: str
+
+
 # ── API 路由：账号管理 ─────────────────────────────────────────────────────
 
 
@@ -463,9 +479,9 @@ class AccountBody(BaseModel):
 def index() -> HTMLResponse:
     html_file = STATIC_DIR / "index.html"
     html_content = html_file.read_text(encoding="utf-8")
-    # 自动注入云端实际生效的 AUTH_TOKEN，实现网页端零配置秒级免输令牌访问！
-    token_inject = f'<script>window.__SERVER_AUTH_TOKEN__ = "{AUTH_TOKEN}";</script>'
-    if "</head>" in html_content:
+    # 仅在显式启用时注入令牌；json.dumps 避免令牌中的引号破坏脚本。
+    if INJECT_AUTH_TOKEN and "</head>" in html_content:
+        token_inject = f"<script>window.__SERVER_AUTH_TOKEN__ = {json.dumps(AUTH_TOKEN)};</script>"
         html_content = html_content.replace("</head>", f"  {token_inject}\n</head>")
     return HTMLResponse(
         content=html_content,
@@ -881,7 +897,7 @@ def api_login_status(
     token: str = Header(default="", alias="X-Auth-Token"),
     account_id: str | None = None,
 ) -> dict:
-    """轮询扫码会话状态与二维码（status: idle/queuing/starting/waiting_scan/success/failed/expired/cancelled）。"""
+    """轮询扫码会话状态与二维码（status: idle/queuing/starting/waiting_scan/waiting_sms/success/failed/expired/cancelled）。"""
     _check_auth(token)
     aid = _resolve_account(account_id)
     return login_session.status(aid)
@@ -895,6 +911,35 @@ def api_login_cancel(
     _check_auth(token)
     aid = _resolve_account(account_id)
     return login_session.cancel(aid)
+
+
+@app.post("/api/login/sms/send")
+def api_login_sms_send(
+    token: str = Header(default="", alias="X-Auth-Token"),
+    account_id: str | None = None,
+) -> dict:
+    """扫码后若触发短信二次验证，由网页端请求向绑定手机发送验证码。"""
+    _check_auth(token)
+    aid = _resolve_account(account_id)
+    res = login_session.request_sms_send(aid)
+    if not res.get("ok"):
+        raise HTTPException(status_code=409, detail=res.get("message") or "当前无法发送短信验证码")
+    return res
+
+
+@app.post("/api/login/sms/submit")
+def api_login_sms_submit(
+    body: SmsCodeBody,
+    token: str = Header(default="", alias="X-Auth-Token"),
+    account_id: str | None = None,
+) -> dict:
+    """提交用户收到的短信验证码，由扫码会话工作线程填入抖音页面。"""
+    _check_auth(token)
+    aid = _resolve_account(account_id)
+    res = login_session.submit_sms_code(aid, body.code)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("message") or "验证码提交失败")
+    return res
 
 
 @app.post("/api/login/check")

@@ -14,6 +14,8 @@ services:
       - HOST=0.0.0.0
       # ⚠️ 部署前务必改成自己的访问口令（随便一串字母数字），改完重启容器生效
       - AUTH_TOKEN=spark_secret_token_change_me
+      # 默认不向网页注入访问口令；仅可信内网需要自动填充时改为 1
+      - INJECT_AUTH_TOKEN=0
       - TZ=Asia/Shanghai
     volumes:
       # 台账/配置/登录态全部落在这个目录，删除容器数据不丢
